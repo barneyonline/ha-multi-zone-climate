@@ -7,7 +7,8 @@ blueprint:
     set temperature to additional per-zone climate entities. Respects manual
     overrides and uses hysteresis only for the stop point. Reacts to selected
     sensor/helper changes, with a periodic watchdog as a fallback. Optionally
-    gates on selected person entities being home.
+    gates on selected person entities being home and defers to an external
+    climate controller until its ownership sensor reports off.
   domain: automation
   source_url: https://github.com/barneyonline/ha-multi-zone-climate/blob/main/blueprints/automation/multi_zone_climate.yaml
 
@@ -41,6 +42,19 @@ blueprint:
     manual_override:
       name: Manual Override Flag
       selector: { entity: { domain: input_boolean } }
+
+    external_climate_control_active:
+      name: External Climate Control Active (optional)
+      description: >-
+        Select the Energy Planner Climate control active binary sensor, or an
+        equivalent ownership signal. Only off permits scheduled writes. On,
+        unknown, unavailable or missing suspends control, including shutdown.
+        Returning to off requests immediate recalculation. Leave empty for
+        independent operation.
+      default: []
+      selector:
+        entity:
+          domain: binary_sensor
 
     trigger_delay:
       name: Trigger Settle Delay
@@ -291,6 +305,7 @@ blueprint:
 
 variables:
   persons: !input persons
+  external_control: !input external_climate_control_active
 
 trigger_variables:
   _interval: !input update_interval
@@ -331,8 +346,27 @@ triggers:
     id: recalculation_state
     entity_id: !input recalculation_entities
 
+  - trigger: state
+    id: external_release
+    entity_id: !input external_climate_control_active
+    to: "off"
+
+# Reserve the single waiting slot for a release during an in-flight service.
+# Ordinary triggers keep the previous behaviour of skipping a busy schedule.
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.id | default('') == 'external_release'
+         or ((this.attributes.current | default(0) | int(0)) == 0
+             and not (external_control and trigger.id == 'recalculation_state'
+                      and trigger.entity_id == external_control)) }}
+
 actions:
   - variables:
+      # A complete takeover and release during one service also invalidates this run.
+      released_at: >-
+        {{ as_timestamp(states[external_control].last_changed)
+           if external_control and is_state(external_control, 'off') else 0 }}
       trigger_delay: !input trigger_delay
       days: !input days
       schedule_start: !input start_time
@@ -353,7 +387,8 @@ actions:
              or (yesterday_key in selected_days and now_time < schedule_end) }}
         {% endif %}
       effective_trigger_delay: >-
-        {{ 0 if trigger.platform == 'time_pattern' else (trigger_delay | float(0)) }}
+        {{ 0 if trigger.platform == 'time_pattern' or trigger.id | default('') == 'external_release'
+           else (trigger_delay | float(0)) }}
 
   - alias: Skip inactive windows and manual overrides before expensive evaluation
     condition: template
@@ -361,8 +396,20 @@ actions:
       {{ (initial_schedule_active | bool)
          and is_state(manual_override_entity, 'off') }}
 
-  - delay:
+  - condition: template
+    value_template: &ownership_unchanged >-
+      {{ not external_control or (is_state(external_control, 'off')
+         and as_timestamp(states[external_control].last_changed) == released_at) }}
+
+  # Interrupt delays on takeover instead of holding up a subsequent release.
+  - wait_template: &ownership_changed >-
+      {{ external_control | length > 0 and (not is_state(external_control, 'off')
+         or as_timestamp(states[external_control].last_changed) != released_at) }}
+    timeout:
       seconds: "{{ effective_trigger_delay }}"
+    continue_on_timeout: true
+  - condition: template
+    value_template: *ownership_unchanged
 
   - variables:
       presence_active: >-
@@ -747,6 +794,8 @@ actions:
   - condition: template
     value_template: &plan_current >-
       {{ is_state(manual_override_entity, 'off')
+         and (not external_control or (is_state(external_control, 'off')
+           and as_timestamp(states[external_control].last_changed) == released_at))
          and as_timestamp(now()) < window_end
          and automation_active == (is_state(enabled_flag_entity, 'on')
            and (not persons or expand(persons) | selectattr('state', 'eq', 'home') | list | count > 0)) }}
@@ -767,8 +816,10 @@ actions:
       sequence:
         - if: "{{ not repeat.first }}"
           then:
-            - delay:
+            - wait_template: *ownership_changed
+              timeout:
                 seconds: "{{ damper_delay | int(0) }}"
+              continue_on_timeout: true
         - condition: template
           value_template: *plan_current
         - condition: template
@@ -791,8 +842,11 @@ actions:
         then:
           - condition: template
             value_template: *controller_online
+          - condition: template
+            value_template: *ownership_unchanged
           - wait_template: >-
-              {{ expand(damper_plan.airflow) | selectattr('state', 'eq', 'on') | list | count > 0 }}
+              {{ (external_control and not is_state(external_control, 'off'))
+                 or expand(damper_plan.airflow) | selectattr('state', 'eq', 'on') | list | count > 0 }}
             timeout: "00:00:10"
             continue_on_timeout: false
       - condition: template
@@ -816,7 +870,11 @@ actions:
       - choose:
           - conditions: "{{ mode in ['heat', 'cool'] and needs_mode_update and set_temp not in [none, '', []] }}"
             sequence:
-              - wait_template: "{{ states(head_entity) == mode }}"
+              - condition: template
+                value_template: *ownership_unchanged
+              - wait_template: >-
+                  {{ (external_control and not is_state(external_control, 'off'))
+                     or states(head_entity) == mode }}
                 timeout: "00:00:10"
                 continue_on_timeout: true
       - condition: template
@@ -843,10 +901,13 @@ actions:
                           entity_id: !input head_unit
                         data:
                           temperature: "{{ set_temp }}"
+                      - condition: template
+                        value_template: *ownership_unchanged
                       - wait_template: >-
                           {% set current = state_attr(head_entity, 'temperature') %}
-                          {{ current not in [none, '', 'unknown', 'unavailable']
-                             and ((current | float) | round(2)) == ((set_temp | float) | round(2)) }}
+                          {{ (external_control and not is_state(external_control, 'off'))
+                             or (current not in [none, '', 'unknown', 'unavailable']
+                               and ((current | float) | round(2)) == ((set_temp | float) | round(2))) }}
                         timeout: "00:00:10"
                         continue_on_timeout: true
               - variables:
@@ -878,7 +939,9 @@ actions:
                       - condition: template
                         value_template: *ready_to_write
                       - wait_template: >-
-                          {% if states(head_entity) != mode %}
+                          {% if external_control and not is_state(external_control, 'off') %}
+                            true
+                          {% elif states(head_entity) != mode %}
                             false
                           {% else %}
                             {% set ns = namespace(ready=true) %}
@@ -906,7 +969,9 @@ actions:
                             {% endif %}
                       - condition: template
                         value_template: "{{ ready_extra_temp_targets_to_update | length > 0 }}"
-                      - delay:
+                      - wait_template: *ownership_changed
+                        continue_on_timeout: true
+                        timeout:
                           seconds: >-
                             {% if needs_mode_update or head_needs_temp_update %}
                               {{ zone_temp_settle_delay | float(0) }}
@@ -965,8 +1030,10 @@ actions:
       sequence:
         - if: "{{ not repeat.first or damper_plan.opens | length > 0 }}"
           then:
-            - delay:
+            - wait_template: *ownership_changed
+              timeout:
                 seconds: "{{ damper_delay | int(0) }}"
+              continue_on_timeout: true
         - condition: template
           value_template: *plan_current
         - condition: template
@@ -984,5 +1051,6 @@ actions:
               target:
                 entity_id: "{{ repeat.item }}"
 
-mode: single
+mode: queued
+max: 2
 max_exceeded: silent

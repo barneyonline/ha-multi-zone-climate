@@ -89,7 +89,7 @@ class ZoneTemperatureRuntimeTests(unittest.IsolatedAsyncioTestCase):
             'ready_extra_temp_targets_to_update': [
                 'climate.one', 'climate.two', 'climate.three'
             ],
-            'window_end': 4102444800, 'manual_override_entity': 'input_boolean.override',
+            'external_control': [], 'window_end': 4102444800, 'manual_override_entity': 'input_boolean.override',
             'enabled_flag_entity': 'input_boolean.enabled',
             'persons': [], 'automation_active': True, 'control_dampers': False,
             'head_entity': 'climate.head', 'mode': mode, 'zone_set_temp': target,
