@@ -80,9 +80,37 @@ The watchdog interval is a fallback. Add recalculation entities only when you
 want selected sensors or helpers to trigger immediate runs. Person triggers
 react only to actual home/away state changes, not GPS attribute updates.
 
-The blueprint runs in `single` mode to avoid overlapping commands to slow HVAC
-controllers. It skips no-op writes and can use an availability entity to avoid
-damper calls while the controller is offline.
+Each schedule runs one command sequence at a time. It skips ordinary triggers
+while busy. A single queue slot lets an external controller hand back control
+while a service call is still finishing.
+
+### Coordinate with Energy Planner
+
+In **each schedule** that shares the HVAC, optionally set **External Climate
+Control Active** to Energy Planner's **Climate control active** binary sensor.
+For example, add this under `use_blueprint.input`:
+
+```yaml
+external_climate_control_active: binary_sensor.energy_planner_climate_control_active
+```
+
+Use the ownership sensor. The climate control switch only indicates that
+Planner is allowed to operate. Keep your existing manual override, classifier
+guard and Planner automation restoration settings. You don't need to add the
+sensor to recalculation entities.
+
+- Leave the input empty to operate independently.
+- With a sensor selected, only `off` permits scheduled writes. While Planner
+  owns or restores the HVAC, the schedule defers all commands, including
+  shutdown and spill damper changes. A missing, unknown or unavailable sensor
+  also pauses control. Check the entity ID if the schedule stays paused.
+- Takeover interrupts settling delays. A command already sent can finish.
+  The schedule discards the old plan even if control returns during that call.
+- When the sensor returns to `off`, an enabled automation immediately
+  reevaluates the current window, override, occupancy and zone demand without
+  waiting for the trigger delay or watchdog. If the automation itself was
+  disabled during that transition, the next normal trigger or watchdog
+  evaluates the current state.
 
 ### Startup and sensor failures
 

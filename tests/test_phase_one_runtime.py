@@ -1,5 +1,6 @@
 """Exercise expanded blueprints with real HA templates and simulated hardware."""
 
+import asyncio
 import tempfile
 import unittest
 from datetime import timedelta
@@ -21,6 +22,7 @@ FLAG = "input_boolean.validation_schedule_guard"
 TIMER = "timer.validation_schedule_guard"
 STAMP = "input_datetime.guard_start"
 DAMPER = "switch.validation_damper"
+OWNER = "binary_sensor.energy_planner_climate_control_active"
 
 
 class BlueprintRuntime(unittest.IsolatedAsyncioTestCase):
@@ -96,7 +98,7 @@ class BlueprintRuntime(unittest.IsolatedAsyncioTestCase):
             self.set(entity, service.removeprefix("turn_"))
         self.after()
 
-    async def execute(self, name, trigger, **options):
+    def expand(self, name, options):
         key = f"blueprints/automation/{name}.yaml"
         source = validator.yaml_util.load_yaml(validator._REPOSITORY_ROOT / key)
         args = (
@@ -108,17 +110,31 @@ class BlueprintRuntime(unittest.IsolatedAsyncioTestCase):
             blueprint, {"use_blueprint": {"path": key, "input": inputs}}
         )
         instance.validate()
-        actions = validator.PLATFORM_SCHEMA(instance.async_substitute())[
-            validator.CONF_ACTIONS
-        ]
-        runner = validator.script.Script(self.hass, actions, name, "automation")
+        config = validator.PLATFORM_SCHEMA(instance.async_substitute())
+        runner = validator.script.Script(
+            self.hass,
+            config[validator.CONF_ACTIONS],
+            name,
+            "automation",
+            script_mode=config["mode"],
+            max_runs=config.get("max", 10),
+        )
+        variables = config.get("variables")
+        return (
+            config,
+            runner,
+            variables.async_render(self.hass, {}) if variables else {},
+        )
+
+    async def execute(self, name, trigger, **options):
+        _, runner, variables = self.expand(name, options)
         await runner.async_run(
-            {"trigger": trigger, "persons": inputs.get("persons", [])},
+            {"trigger": trigger, **variables},
             context=Context(),
         )
         await self.hass.async_block_till_done()
 
-    async def schedule(self, **options):
+    def settings(self, **options):
         now = dt_util.now()
         settings = dict(
             start_time=(now - timedelta(hours=1)).strftime("%H:%M:%S"),
@@ -131,8 +147,13 @@ class BlueprintRuntime(unittest.IsolatedAsyncioTestCase):
             high_temp=24,
             low_temp=19,
         )
+        return settings | options
+
+    async def schedule(self, **options):
         await self.execute(
-            "multi_zone_climate", {"platform": "time_pattern"}, **(settings | options)
+            "multi_zone_climate",
+            {"platform": "time_pattern"},
+            **self.settings(**options),
         )
         self.assertEqual(self.markers, [entity for entity, _ in self.calls])
 
@@ -413,4 +434,191 @@ class BlueprintRuntime(unittest.IsolatedAsyncioTestCase):
                 event=Event("timer.finished", {"entity_id": TIMER}),
             )
         )
+        self.assertEqual(self.calls, [])
+
+    async def test_external_ownership_blocks_start_and_shutdown(self):
+        for state in (None, "unknown", "unavailable", "on"):
+            if state:
+                self.set(OWNER, state)
+            with self.subTest(state=state):
+                self.set(PERSON, "home")
+                self.set(HEAD, "off")
+                await self.schedule(external_climate_control_active=OWNER)
+                self.set(HEAD, "cool")
+                self.set(PERSON, "not_home")
+                await self.schedule(external_climate_control_active=OWNER)
+                self.assertEqual(self.calls, [])
+
+    async def test_unconfigured_schedule_ignores_external_control(self):
+        self.set(OWNER, "on")
+        await self.schedule()
+        self.assertEqual(self.calls[0], (MAIN, "turn_on"))
+
+    async def test_takeover_during_open_interrupts_confirmation(self):
+        self.set(OWNER, "off")
+        self.confirm = False
+        self.after = lambda: self.set(OWNER, "on")
+        async with asyncio.timeout(3):
+            await self.schedule(external_climate_control_active=OWNER)
+        self.assertEqual(self.calls, [(MAIN, "turn_on")])
+
+    async def test_takeover_during_settle_blocks_zone_and_close(self):
+        self.set(OWNER, "off")
+
+        def take_over():
+            if self.calls[-1] == (HEAD, "set_temperature"):
+                self.hass.loop.call_later(0.1, self.set, OWNER, "on")
+
+        self.after = take_over
+        async with asyncio.timeout(3):
+            await self.schedule(
+                external_climate_control_active=OWNER,
+                zone_temperature_entities=[ZONE],
+                zone_cool_temperature_offset=2,
+                zone_temperature_settle_delay=60,
+                damper_delay=60,
+            )
+        self.assertEqual(
+            self.calls,
+            [(MAIN, "turn_on"), (HEAD, "set_hvac_mode"), (HEAD, "set_temperature")],
+        )
+
+    async def test_takeover_during_shutdown_leaves_dampers_alone(self):
+        self.set(OWNER, "off")
+        self.set(HEAD, "cool")
+        self.set(ENABLED, "off")
+        self.after = lambda: self.set(OWNER, "on")
+        await self.schedule(external_climate_control_active=OWNER)
+        self.assertEqual(self.calls, [(HEAD, "set_hvac_mode")])
+
+    async def test_short_takeover_still_invalidates_old_plan(self):
+        self.set(OWNER, "off")
+
+        def cycle():
+            self.set(OWNER, "on")
+            self.set(OWNER, "off")
+
+        self.after = cycle
+        await self.schedule(external_climate_control_active=OWNER)
+        self.assertEqual(self.calls, [(MAIN, "turn_on")])
+
+    async def attach_release(self, **options):
+        """Use HA's state trigger and the expanded schedule's actual queue."""
+        config, runner, schedule_vars = self.expand(
+            "multi_zone_climate",
+            self.settings(
+                external_climate_control_active=OWNER, trigger_delay=60, **options
+            ),
+        )
+        if setup := getattr(validator.trigger, "async_setup", None):
+            await setup(self.hass)
+        triggers = await validator.async_validate_trigger_config(
+            self.hass,
+            [
+                t
+                for t in config[validator.CONF_TRIGGERS]
+                if t.get("id") in ("external_release", "recalculation_state")
+            ],
+        )
+        gate = config[validator.CONF_CONDITIONS][0]["value_template"]
+        gate.hass = self.hass
+
+        async def dispatch(variables, context=None):
+            current = {"attributes": {"current": runner.runs}}
+            if gate.async_render({"this": current, **schedule_vars, **variables}):
+                await runner.async_run(
+                    {**schedule_vars, **variables},
+                    context=context or Context(),
+                )
+
+        remove = await validator.trigger.async_initialize_triggers(
+            self.hass,
+            triggers,
+            dispatch,
+            "automation",
+            "release",
+            lambda *args: None,
+        )
+        self.assertIsNotNone(remove)
+        self.addCleanup(remove)
+        return runner, dispatch
+
+    async def test_release_recalculates_without_watchdog_or_debounce(self):
+        self.set(OWNER, "on")
+        await self.attach_release()
+        async with asyncio.timeout(3):
+            self.set(OWNER, "off")
+            await self.hass.async_block_till_done()
+        self.assertEqual(self.calls[0], (MAIN, "turn_on"))
+        self.assertEqual(self.calls[-1], (BED, "turn_off"))
+
+    async def test_release_respects_manual_override(self):
+        self.set(OWNER, "on")
+        self.set(OVERRIDE, "on")
+        await self.attach_release()
+        self.set(OWNER, "off")
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.calls, [])
+
+    async def test_release_queues_fresh_demand_during_slow_service(self):
+        self.set(OWNER, "off")
+        runner, dispatch = await self.attach_release()
+        opening = asyncio.Event()
+        confirmed = asyncio.Event()
+
+        async def slow_open(call):
+            self.calls.append((MAIN, "turn_on"))
+            opening.set()
+            await confirmed.wait()
+            self.set(MAIN, "on")
+
+        self.hass.services.async_register("switch", "turn_on", slow_open)
+        async with asyncio.timeout(3):
+            ordinary = {"trigger": {"platform": "time_pattern", "id": "2"}}
+            task = asyncio.create_task(dispatch(ordinary))
+            await opening.wait()
+            await dispatch(ordinary)
+            self.assertEqual(runner.runs, 1)
+            # Planner changes ownership independently of the outstanding service.
+            self.set(OWNER, "on")
+            self.set("sensor.validation_living_temperature", "22")
+            self.set("sensor.validation_bedroom_temperature", "28")
+            self.set(OWNER, "off")
+            while runner.runs != 2:
+                await asyncio.sleep(0)
+            self.assertEqual(self.calls, [(MAIN, "turn_on")])
+            confirmed.set()
+            await task
+            await self.hass.async_block_till_done()
+        self.assertEqual(
+            self.calls,
+            [
+                (MAIN, "turn_on"),
+                (HEAD, "set_hvac_mode"),
+                (HEAD, "set_temperature"),
+                (MAIN, "turn_off"),
+            ],
+        )
+
+    async def test_release_outside_window_does_nothing(self):
+        self.set(OWNER, "on")
+        await self.attach_release(start_time="00:00:00", end_time="00:00:00")
+        self.set(OWNER, "off")
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.calls, [])
+
+    async def test_recovery_recalculates_even_if_also_listed_for_recalculation(self):
+        self.set(OWNER, "unavailable")
+        await self.attach_release(recalculation_entities=[OWNER])
+        async with asyncio.timeout(3):
+            self.set(OWNER, "off")
+            await self.hass.async_block_till_done()
+        self.assertEqual(self.calls[0], (MAIN, "turn_on"))
+        self.assertEqual(len(self.calls), 4)
+
+    async def test_release_attribute_updates_do_not_trigger(self):
+        self.set(OWNER, "off")
+        await self.attach_release()
+        self.set(OWNER, "off", {"phase": None})
+        await self.hass.async_block_till_done()
         self.assertEqual(self.calls, [])
