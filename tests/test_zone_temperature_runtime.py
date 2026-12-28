@@ -14,21 +14,15 @@ from homeassistant.helpers.template import Template
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def find_zone_loop(node):
-    """Find the zone loop without depending on surrounding action positions."""
+def mappings(node):
+    """Walk nested action sequences without depending on their positions."""
     if isinstance(node, dict):
-        if node.get('repeat', {}).get('for_each') == (
-            '{{ ready_extra_temp_targets_to_update }}'
-        ):
-            return node
+        yield node
         for value in node.values():
-            if found := find_zone_loop(value):
-                return found
+            yield from mappings(value)
     elif isinstance(node, list):
         for value in node:
-            if found := find_zone_loop(value):
-                return found
-    return None
+            yield from mappings(value)
 
 
 class ZoneTemperatureRuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -43,11 +37,14 @@ class ZoneTemperatureRuntimeTests(unittest.IsolatedAsyncioTestCase):
         source = source.replace('!input manual_override', 'input_boolean.override')
         blueprint = yaml_util.parse_yaml(source)
         self.target_selection = next(
-            action['variables']['extra_temp_targets_to_update']
-            for action in blueprint['actions']
-            if 'extra_temp_targets_to_update' in action.get('variables', {})
+            node['extra_temp_targets_to_update']
+            for node in mappings(blueprint['actions'])
+            if 'extra_temp_targets_to_update' in node
         )
-        loop = find_zone_loop(blueprint)
+        loop = next(
+            node for node in mappings(blueprint['actions'])
+            if node.get('repeat', {}).get('for_each') == '{{ ready_extra_temp_targets_to_update }}'
+        )
         self.assertIsNotNone(loop)
         self.runner = script.Script(
             self.hass, cv.SCRIPT_SCHEMA([loop]), 'zone regression', 'automation'
@@ -57,6 +54,7 @@ class ZoneTemperatureRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.max_active = 0
         self.after_call = lambda: None
         self.hass.states.async_set('input_boolean.override', 'off')
+        self.hass.states.async_set('input_boolean.enabled', 'on')
         self.hass.states.async_set('climate.head', 'heat')
         for zone in ['climate.one', 'climate.two', 'climate.three']:
             self.hass.states.async_set(zone, 'heat', {
@@ -91,6 +89,9 @@ class ZoneTemperatureRuntimeTests(unittest.IsolatedAsyncioTestCase):
             'ready_extra_temp_targets_to_update': [
                 'climate.one', 'climate.two', 'climate.three'
             ],
+            'window_end': 4102444800, 'manual_override_entity': 'input_boolean.override',
+            'enabled_flag_entity': 'input_boolean.enabled',
+            'persons': [], 'automation_active': True, 'control_dampers': False,
             'head_entity': 'climate.head', 'mode': mode, 'zone_set_temp': target,
         }, context=Context())
         await self.hass.async_block_till_done()
