@@ -2,8 +2,8 @@ blueprint:
   name: Dynamic Multi-Zone Climate Schedule
   description: >
     Computes a single global HVAC mode (heat/cool/dry/off) based on the most
-    urgent zone need, applies it once to a shared climate head-unit, then
-    staggers per-zone damper control by urgency. Optionally mirrors the target
+    urgent zone need, opens requested zones before starting the shared
+    head unit, then closes unneeded dampers after confirming airflow. Optionally mirrors the target
     set temperature to additional per-zone climate entities. Respects manual
     overrides and uses hysteresis only for the stop point. Reacts to selected
     sensor/helper changes, with a periodic watchdog as a fallback. Optionally
@@ -107,7 +107,7 @@ blueprint:
 
     damper_controller_available:
       name: Damper Controller Availability Entity (optional)
-      description: Optional binary_sensor, sensor, or switch that reports whether the damper controller is reachable. If provided, damper service calls are skipped unless this entity is on, home, open, or connected.
+      description: With damper control enabled, require on, home, open, or connected before damper, HVAC startup and temperature writes. Shutdown remains available.
       default: ""
       selector:
         entity: {}
@@ -393,6 +393,9 @@ actions:
          and is_state(manual_override_entity, 'off') }}
 
   - variables:
+      window_end: >-
+        {% set end = today_at(schedule_end) %}
+        {{ as_timestamp(end + timedelta(days=1) if end <= now() else end) }}
       enabled_flag_entity: !input enabled_flag
       zones: !input zones
 
@@ -489,22 +492,8 @@ actions:
       automation_active: >-
         {{ is_state(enabled_flag_entity, 'on') and (presence_active | bool) and (schedule_active | bool) }}
 
-      damper_controller_available_state: >-
-        {% if damper_controller_available_entity in [none, '', []] %}
-          available
-        {% else %}
-          {{ states(damper_controller_available_entity) }}
-        {% endif %}
-
-      dampers_available: >-
-        {% if damper_controller_available_entity in [none, '', []] %}
-          true
-        {% else %}
-          {{ damper_controller_available_state in ['on', 'home', 'open', 'connected'] }}
-        {% endif %}
-
       zone_model: >-
-        {% set ns = namespace(out=[], heat_max=0, cool_max=0, dry_max=0, has_valid_temp=false) %}
+        {% set ns = namespace(out=[], heat_max=0, cool_max=0, dry_max=0, has_valid_temp=false, sensors_expected=false) %}
         {% set hbuf = heat_buf | float(0) %}
         {% set cbuf = cool_buf | float(0) %}
         {% set dbuf = dry_buf | float(0) %}
@@ -519,7 +508,11 @@ actions:
             {% set enabled = is_state(z.enabled_flag, 'on') %}
           {% endif %}
 
-          {% if z.damper_switch %}
+          {% if z.damper_switch | default('') %}
+            {# An unavailable enable helper is not an explicit request to shut down. #}
+            {% if enabled or not is_state(z.enabled_flag, 'off') %}
+              {% set ns.sensors_expected = true %}
+            {% endif %}
             {% set data = {
               'switch': z.damper_switch,
               'temp': none,
@@ -534,11 +527,11 @@ actions:
               {% set damper_open = is_state(z.damper_switch, 'on') %}
               {% set t_vals = expand(t_ents)
                  | map(attribute='state')
-                 | reject('in', ['unknown','unavailable','none','None','null'])
+                 | select('is_number')
                  | map('float') | list %}
               {% set h_vals = expand(h_ents)
                  | map(attribute='state')
-                 | reject('in', ['unknown','unavailable','none','None','null'])
+                 | select('is_number')
                  | map('float') | list %}
 
               {% set temp = (t_vals | average(default=none)) %}
@@ -634,7 +627,8 @@ actions:
             'cool': ns.cool_max,
             'dry': ns.dry_max
           },
-          'has_valid_temp': ns.has_valid_temp
+          'has_valid_temp': ns.has_valid_temp,
+          'sensors_expected': ns.sensors_expected
         } }}
 
       zone_data: "{{ zone_model.zones }}"
@@ -682,55 +676,11 @@ actions:
         {% endfor %}
         {{ ns.ids }}
 
-      extra_temp_targets_to_update: >-
-        {% if mode not in ['heat', 'cool'] or zone_set_temp in [none, '', []] %}
-          []
-        {% else %}
-          {% set target = (zone_set_temp | float) | round(2) %}
-          {% set ns = namespace(ids=[]) %}
-          {% for entity in extra_temp_targets %}
-            {% set current = state_attr(entity, 'temperature') %}
-            {% set supported_features = state_attr(entity, 'supported_features') | int(0) %}
-            {% set supports_target_temperature = (supported_features % 2) == 1 %}
-            {# Range and step may change with the head setpoint; check at write time. #}
-            {% if supports_target_temperature
-               and (current in [none, '', 'unknown', 'unavailable']
-                 or ((current | float) | round(2)) != target) %}
-              {% set ns.ids = ns.ids + [entity] %}
-            {% endif %}
-          {% endfor %}
-          {{ ns.ids }}
-        {% endif %}
+      needs_mode_update: "{{ current_hvac_mode != mode }}"
 
-      needs_mode_update: >-
-        {% if mode in [none, '', []] %}
-          false
-        {% elif mode == 'off' and not (has_valid_zone_reading | bool) %}
-          false
-        {% else %}
-          {{ current_hvac_mode != mode }}
-        {% endif %}
-
-      head_needs_temp_update: >-
-        {% if mode not in ['heat', 'cool'] %}
-          false
-        {% elif set_temp in [none, '', []] %}
-          false
-        {% elif head_entity in [none, '', []] %}
-          false
-        {% else %}
-          {% set target = (set_temp | float) | round(2) %}
-          {% set current = state_attr(head_entity, 'temperature') %}
-          {% if current in [none, '', 'unknown', 'unavailable'] %}
-            true
-          {% else %}
-            {{ (current | float) | round(2) != target }}
-          {% endif %}
-        {% endif %}
-
-      damper_updates: >-
+      damper_plan: >-
         {% set ns = namespace(open_items=[], close_items=[], demand_switches=[], airflow_switches=[], keeper=none) %}
-        {% if control_dampers and (dampers_available | bool) %}
+        {% if control_dampers %}
           {% set candidates = zone_data_for_mode if (automation_active | bool) else zone_data %}
           {% for item in candidates %}
             {% set wants_open = (automation_active | bool)
@@ -774,260 +724,265 @@ actions:
           {% for item in candidates %}
             {% set wants_open = item.switch in ns.demand_switches or item.switch == ns.keeper %}
             {% set switch_state = states(item.switch) %}
-            {% if switch_state not in ['unknown', 'unavailable']
+            {% if switch_state in ['on', 'off']
                and ((wants_open and switch_state != 'on')
                  or ((not wants_open) and switch_state == 'on')) %}
-              {% set update = {
-                'switch': item.switch,
-                'desired': 'on' if wants_open else 'off',
-                'airflow_switches': ns.airflow_switches
-              } %}
               {% if wants_open %}
-                {% set ns.open_items = ns.open_items + [update] %}
+                {% set ns.open_items = ns.open_items + [item.switch] %}
               {% else %}
-                {% set ns.close_items = ns.close_items + [update] %}
+                {% set ns.close_items = ns.close_items + [item.switch] %}
               {% endif %}
             {% endif %}
           {% endfor %}
         {% endif %}
-        {# Always establish an airflow path before closing the previous one. #}
-        {{ ns.open_items + ns.close_items }}
+        {{ {'opens': ns.open_items, 'closes': ns.close_items, 'airflow': ns.airflow_switches} }}
 
-  - choose:
-      - conditions: "{{ (schedule_active | bool) and not (automation_active | bool) and is_state(manual_override_entity, 'off') }}"
-        sequence:
-          - choose:
-              - conditions: "{{ control_head and head_entity not in [none, '', []] and current_hvac_mode != 'off' }}"
-                sequence:
-                  - event: multi_zone_climate_scheduled_control
-                    event_data:
-                      entity_id: !input head_unit
-                  - action: climate.set_hvac_mode
-                    target:
-                      entity_id: !input head_unit
-                    data:
-                      hvac_mode: "off"
+  - alias: Hold the current system during total sensor loss, except explicit shutdown
+    condition: template
+    value_template: >-
+      {{ not automation_active or has_valid_zone_reading
+         or (zone_data | length > 0 and not zone_model.sensors_expected) }}
 
-          - choose:
-              - conditions: "{{ control_dampers and dampers_available }}"
-                sequence:
-                  - repeat:
-                      for_each: "{{ damper_updates }}"
-                      sequence:
-                        - if:
+  # Re-render these templates after waits, including between individual writes.
+  - condition: template
+    value_template: &plan_current >-
+      {{ is_state(manual_override_entity, 'off')
+         and as_timestamp(now()) < window_end
+         and automation_active == (is_state(enabled_flag_entity, 'on')
+           and (not persons or expand(persons) | selectattr('state', 'eq', 'home') | list | count > 0)) }}
+
+  - if: "{{ control_head and (not automation_active or mode == 'off') and current_hvac_mode != 'off' }}"
+    then:
+      - event: multi_zone_climate_scheduled_control
+        event_data:
+          entity_id: !input head_unit
+      - action: climate.set_hvac_mode
+        target:
+          entity_id: !input head_unit
+        data:
+          hvac_mode: "off"
+
+  - repeat:
+      for_each: "{{ damper_plan.opens }}"
+      sequence:
+        - if: "{{ not repeat.first }}"
+          then:
+            - delay:
+                seconds: "{{ damper_delay | int(0) }}"
+        - condition: template
+          value_template: *plan_current
+        - condition: template
+          value_template: &controller_online >-
+            {{ damper_controller_available_entity in [none, '', []]
+               or states(damper_controller_available_entity) in ['on', 'home', 'open', 'connected'] }}
+        - if: "{{ is_state(repeat.item, 'off') }}"
+          then:
+            - event: multi_zone_climate_scheduled_control
+              event_data:
+                entity_id: "{{ repeat.item }}"
+            - action: switch.turn_on
+              continue_on_error: true
+              target:
+                entity_id: "{{ repeat.item }}"
+
+  - if: "{{ automation_active and control_head and mode != 'off' }}"
+    then:
+      - if: "{{ control_dampers }}"
+        then:
+          - condition: template
+            value_template: *controller_online
+          - wait_template: >-
+              {{ expand(damper_plan.airflow) | selectattr('state', 'eq', 'on') | list | count > 0 }}
+            timeout: "00:00:10"
+            continue_on_timeout: false
+      - condition: template
+        value_template: *plan_current
+      - condition: template
+        value_template: &ready_to_write >-
+          {{ not control_dampers or
+             ((damper_controller_available_entity in [none, '', []]
+               or states(damper_controller_available_entity) in ['on', 'home', 'open', 'connected'])
+              and expand(damper_plan.airflow) | selectattr('state', 'eq', 'on') | list | count > 0) }}
+      - if: "{{ needs_mode_update and not is_state(head_entity, mode) }}"
+        then:
+          - event: multi_zone_climate_scheduled_control
+            event_data:
+              entity_id: !input head_unit
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: !input head_unit
+            data:
+              hvac_mode: "{{ mode }}"
+      - choose:
+          - conditions: "{{ mode in ['heat', 'cool'] and needs_mode_update and set_temp not in [none, '', []] }}"
+            sequence:
+              - wait_template: "{{ states(head_entity) == mode }}"
+                timeout: "00:00:10"
+                continue_on_timeout: true
+      - condition: template
+        value_template: *plan_current
+      - condition: template
+        value_template: *ready_to_write
+      - choose:
+          - conditions: "{{ mode in ['heat', 'cool'] and set_temp not in [none, '', []] and states(head_entity) == mode }}"
+            sequence:
+              # A mode change can restore a different setpoint.
+              - variables:
+                  head_needs_temp_update: >-
+                    {% set current = state_attr(head_entity, 'temperature') %}
+                    {{ not is_number(current) or
+                       (current | float | round(2)) != (set_temp | float | round(2)) }}
+              - choose:
+                  - conditions: "{{ head_needs_temp_update }}"
+                    sequence:
+                      - event: multi_zone_climate_scheduled_control
+                        event_data:
+                          entity_id: !input head_unit
+                      - action: climate.set_temperature
+                        target:
+                          entity_id: !input head_unit
+                        data:
+                          temperature: "{{ set_temp }}"
+                      - wait_template: >-
+                          {% set current = state_attr(head_entity, 'temperature') %}
+                          {{ current not in [none, '', 'unknown', 'unavailable']
+                             and ((current | float) | round(2)) == ((set_temp | float) | round(2)) }}
+                        timeout: "00:00:10"
+                        continue_on_timeout: true
+              - variables:
+                  extra_temp_targets_to_update: >-
+                    {% if mode not in ['heat', 'cool'] or zone_set_temp in [none, '', []] %}
+                      []
+                    {% else %}
+                      {% set target = (zone_set_temp | float) | round(2) %}
+                      {% set ns = namespace(ids=[]) %}
+                      {% for entity in extra_temp_targets %}
+                        {% set current = state_attr(entity, 'temperature') %}
+                        {% set supported_features = state_attr(entity, 'supported_features') | int(0) %}
+                        {% set supports_target_temperature = (supported_features % 2) == 1 %}
+                        {# Range and step may change with the head setpoint; check at write time. #}
+                        {% if supports_target_temperature
+                           and (current in [none, '', 'unknown', 'unavailable']
+                             or ((current | float) | round(2)) != target) %}
+                          {% set ns.ids = ns.ids + [entity] %}
+                        {% endif %}
+                      {% endfor %}
+                      {{ ns.ids }}
+                    {% endif %}
+
+              - choose:
+                  - conditions: "{{ extra_temp_targets_to_update | length > 0 }}"
+                    sequence:
+                      - condition: template
+                        value_template: *plan_current
+                      - condition: template
+                        value_template: *ready_to_write
+                      - wait_template: >-
+                          {% if states(head_entity) != mode %}
+                            false
+                          {% else %}
+                            {% set ns = namespace(ready=true) %}
+                            {% for entity in extra_temp_targets_to_update %}
+                              {% if states(entity) != mode %}
+                                {% set ns.ready = false %}
+                              {% endif %}
+                            {% endfor %}
+                            {{ ns.ready }}
+                          {% endif %}
+                        timeout: "00:00:20"
+                        continue_on_timeout: true
+                      - variables:
+                          ready_extra_temp_targets_to_update: >-
+                            {% if states(head_entity) != mode %}
+                              []
+                            {% else %}
+                              {% set ns = namespace(ids=[]) %}
+                              {% for entity in extra_temp_targets_to_update %}
+                                {% if states(entity) == mode %}
+                                  {% set ns.ids = ns.ids + [entity] %}
+                                {% endif %}
+                              {% endfor %}
+                              {{ ns.ids }}
+                            {% endif %}
+                      - condition: template
+                        value_template: "{{ ready_extra_temp_targets_to_update | length > 0 }}"
+                      - delay:
+                          seconds: >-
+                            {% if needs_mode_update or head_needs_temp_update %}
+                              {{ zone_temp_settle_delay | float(0) }}
+                            {% else %}
+                              2
+                            {% endif %}
+                      - condition: template
+                        value_template: *plan_current
+                      - condition: template
+                        value_template: *ready_to_write
+                      # A multi-entity service call runs zone writes concurrently.
+                      # AirBase zones share one controller; await each write.
+                      - repeat:
+                          for_each: "{{ ready_extra_temp_targets_to_update }}"
+                          sequence:
                             - condition: template
-                              value_template: "{{ not repeat.first }}"
-                          then:
-                            - delay:
-                                seconds: "{{ damper_delay | int(0) }}"
-                        - condition: state
-                          entity_id: !input manual_override
-                          state: "off"
-                        - choose:
-                            - conditions: "{{ repeat.item.desired == 'on' and states(repeat.item.switch) != 'on' }}"
-                              sequence:
-                                - event: multi_zone_climate_scheduled_control
-                                  event_data:
-                                    entity_id: "{{ repeat.item.switch }}"
-                                - action: switch.turn_on
-                                  continue_on_error: true
-                                  target:
-                                    entity_id: "{{ repeat.item.switch }}"
-                            - conditions: >-
-                                {{ repeat.item.desired == 'off'
-                                   and states(repeat.item.switch) == 'on'
-                                   and (repeat.item.airflow_switches | length == 0
-                                     or expand(repeat.item.airflow_switches)
-                                       | selectattr('state', 'eq', 'on') | list | count > 0) }}
-                              sequence:
-                                - event: multi_zone_climate_scheduled_control
-                                  event_data:
-                                    entity_id: "{{ repeat.item.switch }}"
-                                - action: switch.turn_off
-                                  continue_on_error: true
-                                  target:
-                                    entity_id: "{{ repeat.item.switch }}"
-
-      - conditions: "{{ (automation_active | bool) and is_state(manual_override_entity, 'off') }}"
-        sequence:
-          - choose:
-              - conditions: "{{ control_head }}"
-                sequence:
-                  - condition: state
-                    entity_id: !input manual_override
-                    state: "off"
-                  - choose:
-                      - conditions: "{{ needs_mode_update }}"
-                        sequence:
-                          - event: multi_zone_climate_scheduled_control
-                            event_data:
-                              entity_id: !input head_unit
-                          - action: climate.set_hvac_mode
-                            target:
-                              entity_id: !input head_unit
-                            data:
-                              hvac_mode: "{{ mode }}"
-                  - choose:
-                      - conditions: "{{ mode in ['heat', 'cool'] and needs_mode_update and set_temp not in [none, '', []] }}"
-                        sequence:
-                          - wait_template: "{{ states(head_entity) == mode }}"
-                            timeout: "00:00:10"
-                            continue_on_timeout: true
-                  - condition: state
-                    entity_id: !input manual_override
-                    state: "off"
-                  - choose:
-                      - conditions: "{{ mode in ['heat', 'cool'] and set_temp not in [none, '', []] and states(head_entity) == mode }}"
-                        sequence:
-                          - choose:
-                              - conditions: "{{ head_needs_temp_update }}"
-                                sequence:
-                                  - event: multi_zone_climate_scheduled_control
-                                    event_data:
-                                      entity_id: !input head_unit
-                                  - action: climate.set_temperature
-                                    target:
-                                      entity_id: !input head_unit
-                                    data:
-                                      temperature: "{{ set_temp }}"
-                                  - wait_template: >-
-                                      {% set current = state_attr(head_entity, 'temperature') %}
-                                      {{ current not in [none, '', 'unknown', 'unavailable']
-                                         and ((current | float) | round(2)) == ((set_temp | float) | round(2)) }}
-                                    timeout: "00:00:10"
-                                    continue_on_timeout: true
-                          - choose:
-                              - conditions: "{{ extra_temp_targets_to_update | length > 0 }}"
-                                sequence:
-                                  - condition: state
-                                    entity_id: !input manual_override
-                                    state: "off"
-                                  - wait_template: >-
-                                      {% if states(head_entity) != mode %}
-                                        false
-                                      {% else %}
-                                        {% set ns = namespace(ready=true) %}
-                                        {% for entity in extra_temp_targets_to_update %}
-                                          {% if states(entity) != mode %}
-                                            {% set ns.ready = false %}
-                                          {% endif %}
-                                        {% endfor %}
-                                        {{ ns.ready }}
-                                      {% endif %}
-                                    timeout: "00:00:20"
-                                    continue_on_timeout: true
-                                  - variables:
-                                      ready_extra_temp_targets_to_update: >-
-                                        {% if states(head_entity) != mode %}
-                                          []
-                                        {% else %}
-                                          {% set ns = namespace(ids=[]) %}
-                                          {% for entity in extra_temp_targets_to_update %}
-                                            {% if states(entity) == mode %}
-                                              {% set ns.ids = ns.ids + [entity] %}
-                                            {% endif %}
-                                          {% endfor %}
-                                          {{ ns.ids }}
-                                        {% endif %}
-                                  - condition: template
-                                    value_template: "{{ ready_extra_temp_targets_to_update | length > 0 }}"
-                                  - delay:
-                                      seconds: >-
-                                        {% if needs_mode_update or head_needs_temp_update %}
-                                          {{ zone_temp_settle_delay | float(0) }}
-                                        {% else %}
-                                          2
-                                        {% endif %}
-                                  - condition: state
-                                    entity_id: !input manual_override
-                                    state: "off"
-                                  # A multi-entity service call runs zone writes concurrently.
-                                  # AirBase zones share one controller; await each write.
-                                  - repeat:
-                                      for_each: "{{ ready_extra_temp_targets_to_update }}"
-                                      sequence:
-                                        - condition: state
-                                          entity_id: !input manual_override
-                                          state: "off"
-                                        - condition: template
-                                          value_template: "{{ states(head_entity) == mode }}"
-                                        - if:
-                                            - condition: template
-                                              value_template: >-
-                                                {% set current = state_attr(repeat.item, 'temperature') %}
-                                                {% set target = (zone_set_temp | float) | round(2) %}
-                                                {% set supported_features = state_attr(repeat.item, 'supported_features') | int(0) %}
-                                                {% set min_value = state_attr(repeat.item, 'min_temp') | float(default=none) %}
-                                                {% set max_value = state_attr(repeat.item, 'max_temp') | float(default=none) %}
-                                                {% set step = state_attr(repeat.item, 'target_temp_step') | float(0) %}
-                                                {% set step_ok = true %}
-                                                {% if step > 0 %}
-                                                  {% set rounded = (((target / step) | round(0)) * step) | round(4) %}
-                                                  {% set step_ok = ((rounded - target) | abs) < 0.001 %}
-                                                {% endif %}
-                                                {{ states(repeat.item) == mode
-                                                   and (supported_features % 2) == 1
-                                                   and (min_value is none or target >= min_value)
-                                                   and (max_value is none or target <= max_value)
-                                                   and step_ok
-                                                   and (current in [none, '', 'unknown', 'unavailable']
-                                                     or ((current | float) | round(2)) != target) }}
-                                          then:
-                                            - event: multi_zone_climate_scheduled_control
-                                              event_data:
-                                                entity_id: "{{ repeat.item }}"
-                                            - action: climate.set_temperature
-                                              continue_on_error: true
-                                              target:
-                                                entity_id: "{{ repeat.item }}"
-                                              data:
-                                                temperature: "{{ zone_set_temp }}"
-
-          - choose:
-              - conditions: "{{ control_dampers and dampers_available }}"
-                sequence:
-                  - condition: state
-                    entity_id: !input manual_override
-                    state: "off"
-                  - repeat:
-                      for_each: "{{ damper_updates }}"
-                      sequence:
-                        - condition: state
-                          entity_id: !input manual_override
-                          state: "off"
-                        - if:
+                              value_template: *plan_current
                             - condition: template
-                              value_template: "{{ not repeat.first }}"
-                          then:
-                            - delay:
-                                seconds: "{{ damper_delay | int(0) }}"
-                        - condition: state
-                          entity_id: !input manual_override
-                          state: "off"
-                        - choose:
-                            - conditions: "{{ repeat.item.desired == 'on' and states(repeat.item.switch) != 'on' }}"
-                              sequence:
+                              value_template: *ready_to_write
+                            - condition: template
+                              value_template: "{{ states(head_entity) == mode }}"
+                            - if:
+                                - condition: template
+                                  value_template: >-
+                                    {% set current = state_attr(repeat.item, 'temperature') %}
+                                    {% set target = (zone_set_temp | float) | round(2) %}
+                                    {% set supported_features = state_attr(repeat.item, 'supported_features') | int(0) %}
+                                    {% set min_value = state_attr(repeat.item, 'min_temp') | float(default=none) %}
+                                    {% set max_value = state_attr(repeat.item, 'max_temp') | float(default=none) %}
+                                    {% set step = state_attr(repeat.item, 'target_temp_step') | float(0) %}
+                                    {% set step_ok = true %}
+                                    {% if step > 0 %}
+                                      {% set rounded = (((target / step) | round(0)) * step) | round(4) %}
+                                      {% set step_ok = ((rounded - target) | abs) < 0.001 %}
+                                    {% endif %}
+                                    {{ states(repeat.item) == mode
+                                       and (supported_features % 2) == 1
+                                       and (min_value is none or target >= min_value)
+                                       and (max_value is none or target <= max_value)
+                                       and step_ok
+                                       and (current in [none, '', 'unknown', 'unavailable']
+                                         or ((current | float) | round(2)) != target) }}
+                              then:
                                 - event: multi_zone_climate_scheduled_control
                                   event_data:
-                                    entity_id: "{{ repeat.item.switch }}"
-                                - action: switch.turn_on
+                                    entity_id: "{{ repeat.item }}"
+                                - action: climate.set_temperature
                                   continue_on_error: true
                                   target:
-                                    entity_id: "{{ repeat.item.switch }}"
-                            - conditions: >-
-                                {{ repeat.item.desired == 'off'
-                                   and states(repeat.item.switch) == 'on'
-                                   and (repeat.item.airflow_switches | length == 0
-                                     or expand(repeat.item.airflow_switches)
-                                       | selectattr('state', 'eq', 'on') | list | count > 0) }}
-                              sequence:
-                                - event: multi_zone_climate_scheduled_control
-                                  event_data:
-                                    entity_id: "{{ repeat.item.switch }}"
-                                - action: switch.turn_off
-                                  continue_on_error: true
-                                  target:
-                                    entity_id: "{{ repeat.item.switch }}"
+                                    entity_id: "{{ repeat.item }}"
+                                  data:
+                                    temperature: "{{ zone_set_temp }}"
+
+  - repeat:
+      for_each: "{{ damper_plan.closes }}"
+      sequence:
+        - if: "{{ not repeat.first or damper_plan.opens | length > 0 }}"
+          then:
+            - delay:
+                seconds: "{{ damper_delay | int(0) }}"
+        - condition: template
+          value_template: *plan_current
+        - condition: template
+          value_template: *controller_online
+        - if: >-
+            {{ is_state(repeat.item, 'on')
+               and (not damper_plan.airflow or expand(damper_plan.airflow)
+                 | selectattr('state', 'eq', 'on') | list | count > 0) }}
+          then:
+            - event: multi_zone_climate_scheduled_control
+              event_data:
+                entity_id: "{{ repeat.item }}"
+            - action: switch.turn_off
+              continue_on_error: true
+              target:
+                entity_id: "{{ repeat.item }}"
 
 mode: single
 max_exceeded: silent

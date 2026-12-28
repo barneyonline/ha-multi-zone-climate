@@ -49,6 +49,14 @@ blueprint:
         entity:
           domain: timer
 
+    guard_started_helper:
+      name: Last Guard Start (optional)
+      description: Dedicated input_datetime with date and time. Records the actual start of a completed guard so earlier damper closures survive timer extensions. Leave empty for the legacy single-hold fallback.
+      default: ""
+      selector:
+        entity:
+          domain: input_datetime
+
     manual_override:
       name: Manual Override Flag
       description: Input boolean turned on when this classifier detects a manual climate or damper change.
@@ -235,6 +243,7 @@ actions:
       damper_restore_window_seconds: !input damper_restore_window_seconds
       schedule_guard_flag_entity: !input schedule_guard_flag
       schedule_guard_timer_entity: !input schedule_guard_timer
+      guard_started_entity: !input guard_started_helper
       manual_override_entity: !input manual_override
 
       monitored_entities: >-
@@ -391,6 +400,14 @@ actions:
           {% set restored_at = as_timestamp(trigger.to_state.last_changed, 0) %}
           {% set guard_ended_at = as_timestamp(states[schedule_guard_timer_entity].last_changed, 0) %}
           {% set guard_started_at = guard_ended_at - (schedule_hold_seconds | int(30)) %}
+          {# Only trust a snapshot written at this idle transition. #}
+          {% if guard_started_entity and has_value(guard_started_entity)
+                and 0 <= as_timestamp(states[guard_started_entity].last_updated) - guard_ended_at < 5 %}
+            {% set recorded_start = state_attr(guard_started_entity, 'timestamp') | float(0) %}
+            {% if 0 < recorded_start <= guard_ended_at %}
+              {% set guard_started_at = recorded_start %}
+            {% endif %}
+          {% endif %}
           {% set damper_turned_off_at = as_timestamp(trigger.from_state.last_changed, 0) %}
           {% set elapsed = restored_at - guard_ended_at %}
           {{ guard_ended_at > 0
@@ -412,6 +429,21 @@ actions:
               {{ schedule_guard_timer_event_matches
                  and not is_state(schedule_guard_timer_entity, 'active') }}
         sequence:
+          - if: >-
+              {{ trigger.id == 'schedule_guard_idle' and guard_started_entity
+                 and trigger.from_state is not none and trigger.from_state.state == 'active'
+                 and trigger.to_state.attributes.get('last_transition', 'finished') == 'finished'
+                 and state_attr(guard_started_entity, 'has_date')
+                 and state_attr(guard_started_entity, 'has_time') }}
+            then:
+              - action: input_datetime.set_datetime
+                continue_on_error: true
+                target:
+                  entity_id: "{{ guard_started_entity }}"
+                data:
+                  timestamp: "{{ as_timestamp(trigger.from_state.last_changed) | int }}"
+          - condition: template
+            value_template: "{{ not is_state(schedule_guard_timer_entity, 'active') }}"
           - action: input_boolean.turn_off
             target:
               entity_id: !input schedule_guard_flag
@@ -439,15 +471,25 @@ actions:
             value_template: |-
               {{ trigger.id == 'scheduled_control'
                  and scheduled_control_hits_monitored_entity }}
-        sequence:
+        sequence: &arm_guard
+          # Energy Planner may already have reserved a longer shared guard.
+          - if: >-
+              {{ is_state(schedule_guard_timer_entity, 'idle') or
+                 (is_state(schedule_guard_timer_entity, 'active')
+                  and as_timestamp(state_attr(schedule_guard_timer_entity, 'finishes_at'), 0)
+                    < as_timestamp(now()) + (schedule_hold_seconds | int(30))) }}
+            then:
+              - action: timer.start
+                target:
+                  entity_id: !input schedule_guard_timer
+                data:
+                  duration: "{{ schedule_guard_duration }}"
+          - condition: state
+            entity_id: !input schedule_guard_timer
+            state: active
           - action: input_boolean.turn_on
             target:
               entity_id: !input schedule_guard_flag
-          - action: timer.start
-            target:
-              entity_id: !input schedule_guard_timer
-            data:
-              duration: "{{ schedule_guard_duration }}"
 
       - conditions:
           - alias: Automation or script called a monitored climate or damper service
@@ -458,15 +500,7 @@ actions:
                  and trigger.event.context is not none
                  and trigger.event.context.user_id is none
                  and trigger.event.context.parent_id is not none }}
-        sequence:
-          - action: input_boolean.turn_on
-            target:
-              entity_id: !input schedule_guard_flag
-          - action: timer.start
-            target:
-              entity_id: !input schedule_guard_timer
-            data:
-              duration: "{{ schedule_guard_duration }}"
+        sequence: *arm_guard
 
       - conditions:
           - alias: State change clearly initiated by a HA user context
@@ -499,15 +533,7 @@ actions:
           - alias: Ignore unavailable, unknown and non-change updates
             condition: template
             value_template: "{{ state_change_is_valid }}"
-        sequence:
-          - action: input_boolean.turn_on
-            target:
-              entity_id: !input schedule_guard_flag
-          - action: timer.start
-            target:
-              entity_id: !input schedule_guard_timer
-            data:
-              duration: "{{ schedule_guard_duration }}"
+        sequence: *arm_guard
 
       - conditions:
           - alias: Ambiguous direct state change, likely HomeKit/physical/device-originated

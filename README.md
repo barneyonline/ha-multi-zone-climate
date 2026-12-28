@@ -25,6 +25,19 @@ window filters the root-context `off` to `on` damper rebound reported by some
 controllers after shutdown. Later HomeKit and physical-device changes still
 enable manual override; set the restore window to zero to disable the filter.
 
+If several writes restart the guard, select a dedicated `input_datetime`
+with both date and time in **Last Guard Start** on the classifier. When the
+timer finishes, the classifier records when it first became active. This lets
+it recognise a damper that closed before the final timer restart. Without a
+fresh snapshot it checks only the last configured hold interval, as before.
+Use a separate helper for each classifier. Direct user-context changes still
+take precedence.
+
+If Energy Planner shares the guard flag and timer, keep those same helpers.
+The classifier extends short holds, preserves longer active holds and leaves
+paused timers paused. The guard identifies automated changes. It does not
+prevent two automations from issuing commands at the same time.
+
 ## Setup
 
 Create an automation from the schedule blueprint and select:
@@ -71,9 +84,30 @@ The blueprint runs in `single` mode to avoid overlapping commands to slow HVAC
 controllers. It skips no-op writes and can use an availability entity to avoid
 damper calls while the controller is offline.
 
+### Startup and sensor failures
+
+With damper control enabled, the schedule opens requested zones first. It
+waits up to 10 seconds for at least one requested switch to report on before
+starting the head unit. If none does, it leaves the previous zone open and
+retries on the next trigger. A switch state confirms the controller's report,
+not physical airflow. Head-only schedules do not require a damper response.
+
+The schedule rechecks occupancy, enablement, manual override and the schedule
+end after waits. With damper control enabled, the availability entity also
+gates startup and temperature changes. The head unit can still shut down
+when the damper controller is offline. Add the availability entity to the
+recalculation list for prompt recovery.
+
+Only numeric sensor readings contribute to averages. If no enabled zone
+has a valid temperature, an occupied, enabled schedule leaves the head
+unit and dampers alone. Leaving home, disabling the schedule, or explicitly
+disabling every configured zone still requests shutdown within the active
+window. **Keep One Damper Open** still applies during shutdown.
+
 ## Existing automations
 
-Existing schedule inputs remain compatible. The old
+Existing schedule and classifier inputs remain compatible. **Last Guard Start**
+is optional and requires no changes to individual schedules. The old
 `temperature_sync_script` input is ignored and can be removed; zone temperature
 synchronization is built into the blueprint.
 
