@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from scripts import ha_blueprint_validate as validator
 from homeassistant.core import Context, Event, State
@@ -621,4 +622,235 @@ class BlueprintRuntime(unittest.IsolatedAsyncioTestCase):
         await self.attach_release()
         self.set(OWNER, "off", {"phase": None})
         await self.hass.async_block_till_done()
+        self.assertEqual(self.calls, [])
+
+    def head_for(self, mode, minutes, temperature=25):
+        """Give the head a real state transition with a known age."""
+        self.set(HEAD, "unavailable")
+        self.set(
+            HEAD,
+            mode,
+            {"temperature": temperature},
+            timestamp=dt_util.utcnow().timestamp() - 60 * minutes,
+        )
+
+    async def test_cooling_start_margin_preserves_stop_threshold(self):
+        self.set(MAIN, "on")
+        self.set(BED, "off")
+        self.set("sensor.validation_living_temperature", "24.17")
+        await self.schedule(cool_start_margin=0.3)
+        self.assertEqual(self.calls, [])
+        self.set("sensor.validation_living_temperature", "24.31")
+        await self.schedule(cool_start_margin=0.3)
+        self.assertEqual(self.hass.states.get(HEAD).state, "cool")
+        self.calls.clear()
+        self.markers.clear()
+        self.set("sensor.validation_living_temperature", "23.6")
+        await self.schedule(cool_start_margin=0.3, cool_hysteresis=0.5)
+        self.assertEqual(self.calls, [])
+        self.set("sensor.validation_living_temperature", "23.5")
+        await self.schedule(cool_start_margin=0.3, cool_hysteresis=0.5)
+        self.assertEqual(self.hass.states.get(HEAD).state, "off")
+
+    async def test_margin_respects_zone_helper_and_open_damper(self):
+        self.set("input_number.validation_bedrooms_cool_threshold", "23")
+        self.set("sensor.validation_bedroom_temperature", "23.17")
+        self.set("input_boolean.validation_main_zone", "off")
+        await self.schedule(cool_start_margin=0.3, keep_one_damper_open=False)
+        self.assertEqual(self.hass.states.get(HEAD).state, "off")
+        self.assertNotIn((HEAD, "set_hvac_mode"), self.calls)
+
+    async def test_default_margin_retains_small_cooling_demand(self):
+        self.set("sensor.validation_living_temperature", "24.03")
+        await self.schedule()
+        self.assertEqual(self.hass.states.get(HEAD).state, "cool")
+
+    async def test_default_humidity_priority(self):
+        self.set("sensor.validation_living_humidity", "70")
+        await self.schedule(hum_high=60)
+        self.assertEqual(self.hass.states.get(HEAD).state, "dry")
+
+    async def test_weighted_humidity_changes_winner_and_damper_routing(self):
+        self.set("sensor.validation_bedroom_temperature", "23")
+        self.set("sensor.validation_bedroom_humidity", "70")
+        await self.schedule(hum_high=60, dry_demand_weight=0.2)
+        self.assertEqual(self.hass.states.get(HEAD).state, "cool")
+        self.assertEqual(self.hass.states.get(BED).state, "off")
+        self.assertEqual(self.hass.states.get(MAIN).state, "on")
+
+    async def test_zero_weight_keeps_dry_as_fallback(self):
+        self.set("sensor.validation_living_temperature", "23")
+        self.set("sensor.validation_living_humidity", "70")
+        await self.schedule(hum_high=60, dry_demand_weight=0)
+        self.assertEqual(self.hass.states.get(HEAD).state, "dry")
+        self.assertEqual(self.hass.states.get(MAIN).state, "on")
+
+    async def test_zero_weight_prioritises_heat(self):
+        self.set("sensor.validation_bedroom_temperature", "18")
+        self.set("sensor.validation_living_temperature", "23")
+        self.set("sensor.validation_living_humidity", "90")
+        await self.schedule(hum_high=60, dry_demand_weight=0)
+        self.assertEqual(self.hass.states.get(HEAD).state, "heat")
+
+    async def test_run_hold_keeps_airflow_until_expiry(self):
+        self.set("sensor.validation_living_temperature", "22")
+        self.head_for("cool", 4)
+        await self.schedule(minimum_run_minutes=5, keep_one_damper_open=False)
+        self.assertEqual(self.calls, [])
+        self.head_for("cool", 5)
+        await self.schedule(minimum_run_minutes=5, keep_one_damper_open=False)
+        self.assertEqual(self.calls, [(HEAD, "set_hvac_mode"), (BED, "turn_off")])
+
+    async def test_off_hold_defers_all_startup_work(self):
+        self.head_for("off", 4)
+        await self.schedule(minimum_off_minutes=5)
+        self.assertEqual(self.calls, [])
+        self.head_for("off", 6)
+        self.set(HEAD, "off", {"temperature": 24})
+        await self.schedule(minimum_off_minutes=5)
+        self.assertEqual(self.calls[0], (MAIN, "turn_on"))
+        self.assertEqual(self.hass.states.get(HEAD).state, "cool")
+
+    async def test_direct_switch_obeys_longer_limit(self):
+        for run, change in ((5, 10), (10, 5)):
+            self.head_for("heat", 6)
+            await self.schedule(minimum_run_minutes=run, minimum_mode_minutes=change)
+            self.assertEqual(self.calls, [])
+        self.head_for("heat", 11)
+        await self.schedule(minimum_run_minutes=5, minimum_mode_minutes=10)
+        self.assertEqual(self.hass.states.get(HEAD).state, "cool")
+
+    async def test_mode_hold_routes_remaining_current_demand(self):
+        self.head_for("heat", 2, 21)
+        self.set("sensor.validation_bedroom_temperature", "18")
+        self.set(BED, "off")
+        self.set(MAIN, "on")
+        await self.schedule(minimum_mode_minutes=10, heat_set=21)
+        self.assertEqual(self.calls, [(BED, "turn_on"), (MAIN, "turn_off")])
+
+    async def test_mode_limit_does_not_delay_stop(self):
+        self.head_for("dry", 1)
+        self.set("sensor.validation_living_temperature", "22")
+        await self.schedule(minimum_mode_minutes=20)
+        self.assertEqual(self.hass.states.get(HEAD).state, "off")
+
+    async def test_away_shutdown_bypasses_minimum_run(self):
+        self.set(PERSON, "not_home")
+        self.head_for("cool", 1)
+        await self.schedule(minimum_run_minutes=20)
+        self.assertEqual(self.hass.states.get(HEAD).state, "off")
+
+    async def test_explicit_zone_shutdown_bypasses_minimum_run(self):
+        for zone in ("main", "bedrooms"):
+            self.set(f"input_boolean.validation_{zone}_zone", "off")
+        self.head_for("cool", 1)
+        await self.schedule(minimum_run_minutes=20)
+        self.assertEqual(self.hass.states.get(HEAD).state, "off")
+
+    async def test_damper_only_control_ignores_head_timers(self):
+        await self.schedule(control_head_unit=False, minimum_off_minutes=20)
+        self.assertEqual(self.calls, [(MAIN, "turn_on"), (BED, "turn_off")])
+
+    async def test_timed_plan_invalidated_during_open(self):
+        self.head_for("heat", 20)
+        self.after = lambda: self.set(HEAD, "off")
+        await self.schedule(minimum_off_minutes=5)
+        self.assertEqual(self.calls, [(MAIN, "turn_on")])
+
+    async def test_planner_release_observes_remaining_off_time(self):
+        self.set(OWNER, "on")
+        self.head_for("off", 2)
+        await self.attach_release(minimum_off_minutes=5)
+        self.set(OWNER, "off")
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.calls, [])
+
+    async def attach_expiry(self, **options):
+        config, runner, variables = self.expand(
+            "multi_zone_climate", self.settings(trigger_delay=60, **options)
+        )
+        if setup := getattr(validator.trigger, "async_setup", None):
+            await setup(self.hass)
+        triggers = await validator.async_validate_trigger_config(
+            self.hass,
+            [
+                t
+                for t in config[validator.CONF_TRIGGERS]
+                if t.get("id", "").endswith("_elapsed")
+            ],
+        )
+        trigger_vars = config["trigger_variables"].async_render(
+            self.hass, {}, limited=True
+        )
+
+        async def dispatch(data, context=None):
+            await runner.async_run({**variables, **data}, context=context or Context())
+
+        remove = await validator.trigger.async_initialize_triggers(
+            self.hass,
+            triggers,
+            dispatch,
+            "automation",
+            "expiry",
+            lambda *args: None,
+            variables=trigger_vars,
+        )
+        if remove:
+            self.addCleanup(remove)
+
+    async def test_expiry_recalculates_fresh_demand_without_debounce(self):
+        await self.attach_expiry(
+            minimum_run_minutes=5, minimum_mode_minutes=10, minimum_off_minutes=3
+        )
+        timers = {}
+
+        def capture(hass, period, action, *args, **kwargs):
+            timers[period.total_seconds()] = action
+            return lambda: None
+
+        with patch(
+            "homeassistant.components.homeassistant.triggers.state.async_track_same_state",
+            capture,
+        ):
+            self.head_for("cool", 6)
+            await self.hass.async_block_till_done()
+            self.assertEqual(set(timers), {300, 600})
+            self.set("sensor.validation_living_temperature", "22")
+            async with asyncio.timeout(3):
+                timers[300]()
+                await self.hass.async_block_till_done()
+            self.assertEqual(self.hass.states.get(HEAD).state, "off")
+            self.assertIn(180, timers)
+
+    async def test_default_timing_attaches_no_expiry_listeners(self):
+        await self.attach_expiry()
+        with patch(
+            "homeassistant.components.homeassistant.triggers.state.async_track_same_state"
+        ) as track:
+            self.set(HEAD, "heat")
+            self.set(HEAD, "off")
+            await self.hass.async_block_till_done()
+            track.assert_not_called()
+
+    async def test_timing_requires_known_mode(self):
+        self.set(HEAD, "unavailable")
+        await self.schedule(minimum_off_minutes=5)
+        self.assertEqual(self.calls, [])
+
+    async def test_timing_does_not_keep_disallowed_mode_running(self):
+        self.head_for("heat", 1)
+        self.set("sensor.validation_living_temperature", "22")
+        await self.schedule(minimum_run_minutes=20, allow_heat=False)
+        self.assertEqual(self.hass.states.get(HEAD).state, "off")
+
+    async def test_timing_expiry_defers_to_external_owner(self):
+        self.head_for("off", 10)
+        self.set(OWNER, "on")
+        await self.execute(
+            "multi_zone_climate",
+            {"platform": "state", "id": "off_elapsed"},
+            **self.settings(
+                minimum_off_minutes=5, external_climate_control_active=OWNER
+            ),
+        )
         self.assertEqual(self.calls, [])
