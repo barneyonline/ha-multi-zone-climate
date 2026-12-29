@@ -5,7 +5,7 @@ blueprint:
     urgent zone need, opens requested zones before starting the shared
     head unit, then closes unneeded dampers after confirming airflow. Optionally mirrors the target
     set temperature to additional per-zone climate entities. Respects manual
-    overrides and uses hysteresis only for the stop point. Reacts to selected
+    overrides and supports separate start and stop thresholds. Reacts to selected
     sensor/helper changes, with a periodic watchdog as a fallback. Optionally
     gates on selected person entities being home and defers to an external
     climate controller until its ownership sensor reports off.
@@ -182,6 +182,39 @@ blueprint:
         entity:
           domain: input_number
 
+    cool_start_margin:
+      name: Cooling Start Margin
+      description: Additional degrees above each zone's high threshold before starting cooling in that zone. Does not change the stop threshold or setpoint.
+      default: 0
+      selector: { number: { min: 0, max: 3, step: 0.1, unit_of_measurement: "°C" } }
+
+    dry_demand_weight:
+      name: Dry Mode Demand Weight
+      description: >-
+        Multiply the humidity excess in percentage points when comparing dry
+        demand with heating or cooling demand in degrees. 1 keeps the original
+        ranking. 0 allows dry only when no zone needs heating or cooling.
+      default: 1
+      selector: { number: { min: 0, max: 2, step: 0.05, mode: box } }
+
+    minimum_run_minutes:
+      name: Minimum Run Time
+      description: Minutes to keep a reported heat, cool or dry mode before a demand-driven stop or mode change. Zero disables this limit.
+      default: 0
+      selector: { number: { min: 0, max: 120, step: 1, unit_of_measurement: min } }
+
+    minimum_off_minutes:
+      name: Minimum Off Time
+      description: Minutes to wait after the head unit reports off before starting it again. Zero permits immediate startup.
+      default: 0
+      selector: { number: { min: 0, max: 120, step: 1, unit_of_measurement: min } }
+
+    minimum_mode_minutes:
+      name: Minimum Time Before Switching Modes
+      description: Minutes in the current mode before switching directly between heat, cool and dry. The longer of this and Minimum Run Time applies. Does not delay shutdown.
+      default: 0
+      selector: { number: { min: 0, max: 120, step: 1, unit_of_measurement: min } }
+
     heat_hysteresis:
       name: Heat Hysteresis
       description: Extra temperature above the heat start threshold required before an active heating zone stops calling for heat.
@@ -309,12 +342,37 @@ variables:
 
 trigger_variables:
   _interval: !input update_interval
+  _run_minutes: !input minimum_run_minutes
+  _off_minutes: !input minimum_off_minutes
+  _mode_minutes: !input minimum_mode_minutes
 
 triggers:
   - trigger: time
     at: !input start_time
   - trigger: time
     at: !input end_time
+  # Re-evaluate fresh demand at expiry without sleeping through a takeover.
+  - trigger: state
+    id: run_elapsed
+    entity_id: !input head_unit
+    to: [heat, cool, dry]
+    for:
+      minutes: !input minimum_run_minutes
+    enabled: "{{ _run_minutes > 0 }}"
+  - trigger: state
+    id: off_elapsed
+    entity_id: !input head_unit
+    to: "off"
+    for:
+      minutes: !input minimum_off_minutes
+    enabled: "{{ _off_minutes > 0 }}"
+  - trigger: state
+    id: mode_elapsed
+    entity_id: !input head_unit
+    to: [heat, cool, dry]
+    for:
+      minutes: !input minimum_mode_minutes
+    enabled: "{{ _mode_minutes > _run_minutes }}"
   # Periodic fallback for missed or unselected state changes.
   - trigger: time_pattern
     minutes: "/1"
@@ -387,7 +445,8 @@ actions:
              or (yesterday_key in selected_days and now_time < schedule_end) }}
         {% endif %}
       effective_trigger_delay: >-
-        {{ 0 if trigger.platform == 'time_pattern' or trigger.id | default('') == 'external_release'
+        {{ 0 if trigger.platform == 'time_pattern' or trigger.id | default('') in
+             ['external_release', 'run_elapsed', 'off_elapsed', 'mode_elapsed']
            else (trigger_delay | float(0)) }}
 
   - alias: Skip inactive windows and manual overrides before expensive evaluation
@@ -514,6 +573,11 @@ actions:
 
       heat_buf: !input heat_hysteresis
       cool_buf: !input cool_hysteresis
+      cool_margin: !input cool_start_margin
+      dry_weight: !input dry_demand_weight
+      run_minutes: !input minimum_run_minutes
+      off_minutes: !input minimum_off_minutes
+      mode_minutes: !input minimum_mode_minutes
       dry_buf: !input dry_hysteresis
       head_entity: !input head_unit
       damper_delay: !input damper_delay
@@ -623,7 +687,7 @@ actions:
 
               {% set heat_start = z_low %}
               {% set heat_stop = z_low + hbuf %}
-              {% set cool_start = z_high %}
+              {% set cool_start = z_high + (cool_margin | float(0)) %}
               {% set cool_stop = z_high - cbuf %}
               {% set dry_start = z_hum_h %}
               {% set dry_stop = z_hum_h - dbuf %}
@@ -672,7 +736,8 @@ actions:
           'scores': {
             'heat': ns.heat_max,
             'cool': ns.cool_max,
-            'dry': ns.dry_max
+            'dry': (ns.dry_max * (dry_weight | float(1)))
+                   if ns.heat_max > 0 or ns.cool_max > 0 else ns.dry_max
           },
           'has_valid_temp': ns.has_valid_temp,
           'sensors_expected': ns.sensors_expected
@@ -682,9 +747,33 @@ actions:
 
       scores: "{{ zone_model.scores }}"
 
-      mode: >-
+      requested_mode: >-
         {% set best = scores | dictsort(by='value', reverse=true) | first %}
         {{ best[0] if best and best[1] > 0 else 'off' }}
+
+      # Use reported mode age across schedule handovers. Attribute updates do
+      # not reset last_changed. Explicit shutdown and damper-only runs bypass holds.
+      timing_active: >-
+        {{ control_head and automation_active and zone_model.sensors_expected
+           and [run_minutes, off_minutes, mode_minutes] | max > 0 }}
+      mode_since: >-
+        {{ as_timestamp(states[head_entity].last_changed)
+           if timing_active and has_value(head_entity) else 0 }}
+      transition_minutes: >-
+        {% if not timing_active or current_hvac_mode == requested_mode %}
+          0
+        {% elif current_hvac_mode == 'off' %}
+          {{ off_minutes }}
+        {% elif (current_hvac_mode == 'heat' and allow_heat)
+              or (current_hvac_mode == 'cool' and allow_cool)
+              or (current_hvac_mode == 'dry' and allow_dry) %}
+          {{ run_minutes if requested_mode == 'off' else [run_minutes, mode_minutes] | max }}
+        {% else %}
+          0
+        {% endif %}
+      transition_held: >-
+        {{ transition_minutes > 0 and as_timestamp(now()) < mode_since + 60 * transition_minutes }}
+      mode: "{{ current_hvac_mode if transition_held else requested_mode }}"
 
       has_valid_zone_reading: "{{ zone_model.has_valid_temp }}"
 
@@ -790,6 +879,16 @@ actions:
       {{ not automation_active or has_valid_zone_reading
          or (zone_data | length > 0 and not zone_model.sensors_expected) }}
 
+  - alias: Require a known head mode when timing limits apply
+    condition: template
+    value_template: "{{ not timing_active or mode_since > 0 }}"
+
+  - alias: Preserve airflow while a transition is deferred and no zone still needs the current mode
+    condition: template
+    value_template: >-
+      {{ not transition_held or (mode in ['heat', 'cool', 'dry']
+         and zone_data | selectattr(mode, 'gt', 0) | list | count > 0) }}
+
   # Re-render these templates after waits, including between individual writes.
   - condition: template
     value_template: &plan_current >-
@@ -857,6 +956,11 @@ actions:
              ((damper_controller_available_entity in [none, '', []]
                or states(damper_controller_available_entity) in ['on', 'home', 'open', 'connected'])
               and expand(damper_plan.airflow) | selectattr('state', 'eq', 'on') | list | count > 0) }}
+      - alias: Discard a stale transition if the head changed during damper opening
+        condition: template
+        value_template: >-
+          {{ not timing_active or (is_state(head_entity, current_hvac_mode)
+             and as_timestamp(states[head_entity].last_changed) == mode_since) }}
       - if: "{{ needs_mode_update and not is_state(head_entity, mode) }}"
         then:
           - event: multi_zone_climate_scheduled_control
@@ -1025,6 +1129,8 @@ actions:
                                   data:
                                     temperature: "{{ zone_set_temp }}"
 
+  - condition: template
+    value_template: "{{ not timing_active or is_state(head_entity, mode) }}"
   - repeat:
       for_each: "{{ damper_plan.closes }}"
       sequence:

@@ -84,6 +84,46 @@ Each schedule runs one command sequence at a time. It skips ordinary triggers
 while busy. A single queue slot lets an external controller hand back control
 while a service call is still finishing.
 
+### Tune cooling and humidity demand
+
+If a bedroom repeatedly restarts cooling just above its high threshold, try
+**Cooling Start Margin** on the overnight schedule. With a 23°C threshold,
+a 0.3°C margin and 0.5°C **Cool Hysteresis**, a zone starts calling for
+cooling above 23.3°C. Once its damper is open and the head is cooling, it
+stops calling at or below 22.5°C. Increasing hysteresis alone would lower
+the stop temperature. The margin leaves the stop temperature and setpoint
+unchanged. Its default is 0°C.
+
+**Dry Mode Demand Weight** scales the humidity score only when dry competes
+with heating or cooling. At the default of 1, each percentage point of excess
+humidity counts as one degree of temperature demand. At 0.2, five percentage
+points count as one degree. Set it to 0 to use dry only when there is no
+heating or cooling demand. **Allow Dry Mode** and the dry temperature and
+humidity thresholds still apply.
+
+### Limit scheduled cycling
+
+All three limits default to zero minutes. They use the time since Home
+Assistant last saw the head unit change mode, including changes made by
+another schedule or Energy Planner. They cannot measure compressor runtime.
+
+| Input | Effect |
+| --- | --- |
+| Minimum Run Time | Hold heat, cool or dry before stopping for lack of demand or switching directly to another mode. |
+| Minimum Off Time | Defer startup while the head has been off for less than this interval. |
+| Minimum Time Before Switching Modes | For direct heat, cool or dry changes, apply the longer of this interval and Minimum Run Time. This setting alone allows immediate shutdown. |
+
+During a hold, zones still requesting the current mode can receive airflow.
+If none do, the schedule leaves the head and dampers alone until reevaluation.
+A long hold can therefore keep conditioning a room after demand ends.
+Leaving home, disabling the schedule or disabling every zone bypasses these
+limits. Manual override and external ownership still take precedence.
+
+Home Assistant checks fresh demand when a configured interval expires.
+Normal triggers also check elapsed time. A reload can clear pending state
+timers, so keep the watchdog enabled. Use consistent settings across
+schedules if the same limits should apply at each handover.
+
 ### Coordinate with Energy Planner
 
 In **each schedule** that shares the HVAC, optionally set **External Climate
